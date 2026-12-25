@@ -3065,7 +3065,13 @@ begin
   if ID < 0 then
     Exit;
   if ID < MATERIAL_BUTTON_COUNT then
-    FSelectedMaterial := MATERIAL_BUTTONS[ID].Mat
+  begin
+    FSelectedMaterial := MATERIAL_BUTTONS[ID].Mat;
+    FSelectTool := False;
+    if FPendingGameMode = 4 then
+      FPendingGameMode := 0;
+  end
+
   else if ID = BTN_BRUSH_MINUS then
   begin
     FBrushRadius := ClampI(FBrushRadius - 1, 1, 10);
