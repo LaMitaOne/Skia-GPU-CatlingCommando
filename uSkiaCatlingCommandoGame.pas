@@ -1402,7 +1402,11 @@ begin
   if Kind = smkMortar then
     Result := SiloIntact(Side)
   else
+  begin
     Result := ModuleCore(Side, Kind, CX, CY, CZ) and (HeightAt(CX, CZ) >= CY);
+    if Result and FSurfaceValid then
+      Result := (FSurface[CX + FGridW * CZ] = SBX_MAT_WALL);
+  end;
 end;
 
 procedure TSandboxGame.UpdateModules;
@@ -2376,7 +2380,8 @@ begin
   end
   else
   begin
-    U.BaseY := HeightAt(AX, AZ) + 1;
+    SideH := SideBaseH(Ord(AIsEnemy));
+    U.BaseY := Max(HeightAt(AX, AZ) + 1, SideH);
     U.PosY := U.BaseY;   // ground units: sub-voxel Y follows BaseY exactly
   end;
   if AIsEnemy then
@@ -4520,7 +4525,7 @@ procedure TSandboxGame.UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single;
   out Cliff: Boolean);
 var
   FwdX, FwdZ, RgtX, RgtZ: Single;
-  HA, HB, HL, HR, DPitch, DRoll, TPitch, TRoll: Single;
+  HA, HB, HL, HR, Climb, DPitch, DRoll, TPitch, TRoll: Single;
   AX, AZ, BX, BZ, LX, LZ, RX, RZ: Integer;
 begin
   SpeedFactor := 1.0;
@@ -4542,16 +4547,17 @@ begin
   end;
   FwdX := Cos(U.Angle);
   FwdZ := Sin(U.Angle);
-  RgtX := -FwdZ;
-  RgtZ := FwdX;
+  // right-handed horizontal basis with +Y up: right = up x fwd
+  RgtX := FwdZ;
+  RgtZ := -FwdX;
   AX := Round(U.CX + FwdX * SBX_SLOPE_AHEAD);
   AZ := Round(U.CZ + FwdZ * SBX_SLOPE_AHEAD);
   BX := Round(U.CX - FwdX * SBX_SLOPE_AHEAD);
   BZ := Round(U.CZ - FwdZ * SBX_SLOPE_AHEAD);
-  LX := Round(U.CX + RgtX * SBX_SLOPE_AHEAD);
-  LZ := Round(U.CZ + RgtZ * SBX_SLOPE_AHEAD);
-  RX := Round(U.CX - RgtX * SBX_SLOPE_AHEAD);
-  RZ := Round(U.CZ - RgtZ * SBX_SLOPE_AHEAD);
+  LX := Round(U.CX - RgtX * SBX_SLOPE_AHEAD);
+  LZ := Round(U.CZ - RgtZ * SBX_SLOPE_AHEAD);
+  RX := Round(U.CX + RgtX * SBX_SLOPE_AHEAD);
+  RZ := Round(U.CZ + RgtZ * SBX_SLOPE_AHEAD);
   HA := HeightAt(AX, AZ);
   HB := HeightAt(BX, BZ);
   HL := HeightAt(LX, LZ);
@@ -4562,21 +4568,19 @@ begin
     out. }
   if (HA - (U.BaseY - 1)) > SBX_MAX_STEP then
     Cliff := True;
-  // pitch: nose up when the ground ahead is higher (positive = climb)
-  DPitch := (HB - HA) / (2.0 * SBX_SLOPE_AHEAD);
-  TPitch := ArcTan(DPitch);
-  // roll: right side higher tilts the hull to the left
-  DRoll := (HR - HL) / (2.0 * SBX_SLOPE_AHEAD);
-  TRoll := ArcTan(DRoll);
-  TPitch := EnsureRange(TPitch, -SBX_SLOPE_MAX_ANG, SBX_SLOPE_MAX_ANG);
-  TRoll := EnsureRange(TRoll, -SBX_SLOPE_MAX_ANG, SBX_SLOPE_MAX_ANG);
+  Climb := (HA - HB) / (2.0 * SBX_SLOPE_AHEAD);
+  DPitch := -Climb;
+  DRoll := (HL - HR) / (2.0 * SBX_SLOPE_AHEAD);
+  TPitch := EnsureRange(ArcTan(DPitch), -SBX_SLOPE_MAX_ANG, SBX_SLOPE_MAX_ANG);
+  TRoll := EnsureRange(ArcTan(DRoll), -SBX_SLOPE_MAX_ANG, SBX_SLOPE_MAX_ANG);
   U.Pitch2 := U.Pitch2 + (TPitch - U.Pitch2) * SBX_SLOPE_SMOOTH;
   U.Roll2 := U.Roll2 + (TRoll - U.Roll2) * SBX_SLOPE_SMOOTH;
   // uphill speed: climbing angles cost speed down to SBX_SLOPE_SPEED_MIN
-  if TPitch > 0.05 then
-    SpeedFactor := 1.0 - (TPitch / SBX_SLOPE_MAX_ANG) *
-      (1.0 - SBX_SLOPE_SPEED_MIN);
+  if Climb > 0.05 then
+    SpeedFactor := 1.0 - (EnsureRange(ArcTan(Climb), 0.0, SBX_SLOPE_MAX_ANG) /
+      SBX_SLOPE_MAX_ANG) * (1.0 - SBX_SLOPE_SPEED_MIN);
 end;
+
 
 { =============================================================================
   HYBRID SDF TREE ANCHORS
@@ -4819,9 +4823,7 @@ begin
       Break;
     end;
   end;
-  // enemy structures: the three module cores of the enemy half
-  StructuresLeft := ModuleIntact(1, smkMortar) or ModuleIntact(1, smkRamp)
-    or ModuleIntact(1, smkPad);
+  StructuresLeft := SiloIntact(1);
   // BeginBattle fields an enemy army, so a started match always had at
   // least one enemy unit on the field.
   if (not EnemyLeft) and (not StructuresLeft) and FGameStarted then
@@ -5536,7 +5538,7 @@ begin
     end;
     UpdateFx(Dt);   // age out the tracks + dust puffs
     // "Only Build": no AI timers, no enemy spawns, no enemy shelling
-    if not FOnlyBuild then
+    if (not FOnlyBuild) and (FVictoryTimer <= 0) and (not FNextLevelPending) then
       UpdateAI(Dt);
   end;
 

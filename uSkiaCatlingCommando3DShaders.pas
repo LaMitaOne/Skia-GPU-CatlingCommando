@@ -1596,18 +1596,12 @@ begin
   Result := Result + '  float dtr = sdRoundBox(q - vec3(0.0, 0.14, 0.58), vec3(0.80, 0.14, 0.10), 0.05);'#10;
   Result := Result + '  dtr = min(dtr, sdRoundBox(q - vec3(0.0, 0.14, -0.58), vec3(0.80, 0.14, 0.10), 0.05));'#10;
   Result := Result + '  if (dtr < d) { d = dtr; mat = SM_TANKHULL; }'#10;
-  Result := Result + '  // turret: rotates independently around TurretYaw (team colour).'#10;
-  Result := Result + '  // Basis built from the ABSOLUTE turretYaw (mouse / target angle):'#10;
-  Result := Result + '  // turretYaw is world-absolute while the model pivot is hull-local,'#10;
-  Result := Result + '  // so the pivot is rotated into world / unit space first - the'#10;
-  Result := Result + '  // basis projection tracks the aim exactly, whatever the hull'#10;
-  Result := Result + '  // heading.'#10;
-  Result := Result + '  vec3 tpiv = vec3(0.05, 0.46, 0.0);'#10;
-  Result := Result + '  vec3 pivW = tpiv.x * fwd + tpiv.y * up + tpiv.z * right;'#10;
-  Result := Result + '  vec3 pw = p - pivW;'#10;
-  Result := Result + '  vec3 tfwd = vec3(cos(turretYaw), 0.0, sin(turretYaw));'#10;
-  Result := Result + '  vec3 tright = vec3(-tfwd.z, 0.0, tfwd.x);'#10;
-  Result := Result + '  vec3 t = vec3(dot(pw, tfwd), pw.y, dot(pw, tright));'#10;
+  Result := Result + '  // turret: rotates around relative turretYaw in the tilted hull space'#10;
+  Result := Result + '  vec3 tq = q - vec3(0.05, 0.46, 0.0);'#10;
+  Result := Result + '  float relYaw = turretYaw - heading;'#10;
+  Result := Result + '  float tc = cos(relYaw);'#10;
+  Result := Result + '  float ts = sin(relYaw);'#10;
+  Result := Result + '  vec3 t = vec3(tq.x * tc + tq.z * ts, tq.y, -tq.x * ts + tq.z * tc);'#10;
   Result := Result + '  float dtu = sdRoundBox(t, vec3(0.26, 0.12, 0.30), 0.05);'#10;
   Result := Result + '  // barrel with recoil: pulls back a beat while shudder > 0'#10;
   Result := Result + '  float recoil = (shudder > 0.0) ? 0.10 : 0.0;'#10;
@@ -1623,6 +1617,7 @@ begin
   Result := Result + '  return evalTankSDFPR(p, heading, turretYaw, shudder, teamCol, 0.0, 0.0);'#10;
   Result := Result + '}'#10;
   Result := Result + ''#10;
+
   Result := Result + '// ------------------ evalCatlingSDFPR --------------------------------------'#10;
   Result := Result + '// Slope-tilted wrapper of the catling body: the same heading basis'#10;
   Result := Result + '// rotated by the pitch / roll pair so catlings rest flush on hills.'#10;

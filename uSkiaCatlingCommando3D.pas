@@ -5024,18 +5024,25 @@ var
   TB: TPowderToolbar;
   InfoRect: TRectF;
   Side: Boolean;
+  CX, CY: Single;
 begin
   inherited;
   FParamLock.Acquire;
   try
-    FMousePos := PointF(X, Y);
+    CX := ClampF(X, 0, Width);
+    CY := ClampF(Y, 0, Height);
+    FMousePos := PointF(CX, CY);
     if FSelectDrag then
     begin
-      // live rubber band of the box select + accumulated drag distance
-      // (distinguishes a short click from a box drag on MouseUp)
-      FSelectMoved := FSelectMoved + Abs(X - FSelectX1) + Abs(Y - FSelectY1);
-      FSelectX1 := X;
-      FSelectY1 := Y;
+      FSelectMoved := FSelectMoved + Abs(CX - FSelectX1) + Abs(CY - FSelectY1);
+      FSelectX1 := CX;
+      FSelectY1 := CY;
+      if not (ssLeft in Shift) then
+      begin
+        FSelectDrag := False;
+        if FSelectMoved < 6 then
+          FPendingSelectClick := True;
+      end;
     end;
     if FOrbiting and (FMode <> sbmHeli) then
     begin
@@ -5069,27 +5076,26 @@ begin
 end;
 
 procedure TSkiaCatlingCommando3D.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Single);
+var
+  CX, CY: Single;
 begin
   inherited;
   FParamLock.Acquire;
   try
-    FMousePos := PointF(X, Y);
+    CX := ClampF(X, 0, Width);
+    CY := ClampF(Y, 0, Height);
+    FMousePos := PointF(CX, CY);
     if Button = TMouseButton.mbLeft then
     begin
       FPainting := False;
-      // Box select keeps the units marked; the worker applied the rectangle
-      // to the unit set continuously while the band was live.
       if FSelectDrag then
       begin
+        FSelectX1 := CX;
+        FSelectY1 := CY;
         FSelectDrag := False;
-        // short click (almost no drag) = direct order of the Select tool,
-        // resolved against the current 3D pick by the worker thread
         if FSelectMoved < 6 then
           FPendingSelectClick := True;
       end;
-      { DIG TOOL release - the worker resolves the pressed start point
-        (FDigStart*) + its own current pick into a hide hole (short click)
-        or a tunnel order (drag). }
       if FDigDragUI then
       begin
         FDigDragUI := False;
@@ -5107,9 +5113,6 @@ begin
         FPendingMoveX := -1; // use the current 3D pick
         FPendingMoveZ := -1;
       end;
-      { In the DIG TOOL mode a right CLICK (no orbit drag) CANCELS the
-        highlighted target mode back to Build/RTS without issuing an
-        order. }
       if (FMode = sbmDig) and (FOrbitMoved < 6) then
       begin
         FPendingGameMode := 0;   // back to sbmBuild
@@ -5122,6 +5125,7 @@ begin
     FParamLock.Release;
   end;
 end;
+
 
 procedure TSkiaCatlingCommando3D.MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean);
 var
