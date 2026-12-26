@@ -1,5 +1,5 @@
 {*******************************************************************************
-  uSkiaCatlingCommandoGame (Sandbox Battle Logic - pure simulation, no GL / Skia)
+  uSkiaCatlingCommandoGame v0.5 (Sandbox Battle Logic - pure simulation, no GL / Skia)
 ********************************************************************************
   Gameplay layer for the uSkiaCatlingCommando3D voxel sandbox
   ("Catling Command"):
@@ -33,9 +33,10 @@
       direct control of that unit index) with per-kind WASD controls (see
       TSbxControlInput).
     - Mass-conserving 1:1 digging: OrderSelectedDigHole (click) digs a hide
-      hollow and rests in cover; OrderSelectedDigTunnel (drag) carves a 2x2
-      lane. Tanks buried under bulk matter freeze (Buried) until catlings
-      dig them free.
+    hollow and rests in cover; OrderSelectedDigTunnel (drag) carves a
+    3-wide standing lane along the drag line (the spoil lands 4..6 voxels
+    behind the digger). Tanks buried under loose bulk matter freeze
+    (Buried) until catlings dig them free.
     - Battlefield visuals (pure render markers): a 0.18 s LaserVisTimer
       after firing (two-stage beam glow in SRC_RENDER), measured CurSpeed,
       bounded ring buffers for tracks (96 entries) and flat dust puffs
@@ -87,6 +88,7 @@ const
   SBX_MAT_ICE = 16;
   SBX_MAT_ARMOR_P = 17;   // player team armor (cyan)  - matches MAT_ARMOR_P
   SBX_MAT_ARMOR_E = 18;   // enemy team armor (red)   - matches MAT_ARMOR_E
+  SBX_MAT_SOIL = 19;     // cohesive subsoil        - matches MAT_SOIL
 
   { Combat tuning }
   SBX_MAX_STEP = 3;        // max walkable height difference between columns
@@ -145,7 +147,8 @@ const
   { T-1000 wreck reflow }
   SBX_CLUSTER_MAX = 31;       // cluster ids ride in the 5 unused spawn bits
   SBX_REFORM_MIN = 0.55;      // reform threshold: "half the hull plus a chain"
-  SBX_REFORM_DELAY = 1.6;     // pause after the explosion before reforming (s)
+  SBX_REFORM_DELAY = 8.0;     // settling pause after the explosion before the
+                              // wreck field sweeps the site and reforms (s)
   SBX_PICKUP_RADIUS = 5.0;    // part pickup radius around a damaged tank
   SBX_PICKUP_PER_TICK = 4;    // loose parts pulled back per tick
   SBX_MERGE_RADIUS = 3.0;     // wreck merge distance between two units
@@ -210,6 +213,30 @@ const
     permanent lift off the ground. The heightmap never reports steam as
     ground anyway (the shader excludes gases), so this is pure flavour. }
   SBX_STEAM_CATLING_NUDGE = 0.05;
+
+  { SHORT-LIVED RADIAL FLASHES - a fixed pool of up to 8 active point
+    flashes (explosions, shots, burning wrecks) rendered by SRC_RENDER as
+    quadratic-attenuated light. Intensity decays by this factor per 25 Hz
+    tick; a flash leaves the pool once it drops below SBX_FLASH_MIN. }
+  SBX_FLASH_MAX = 8;
+  SBX_FLASH_DECAY = 0.78;
+  SBX_FLASH_MIN = 0.02;
+
+  { TERRAIN SLOPE ALIGNMENT - ground units sample the heights this far
+    ahead / behind / left / right along the heading, clamp the derived
+    pitch / roll to this bound (radians) and ease toward the target. }
+  SBX_SLOPE_AHEAD = 1.5;
+  SBX_SLOPE_MAX_ANG = 0.55;
+  SBX_SLOPE_SMOOTH = 0.25;
+  { Uphill drives cost speed: the slowdown grows linearly with the climb
+    angle up to this factor; a step higher than SBX_MAX_STEP is a cliff
+    and blocks the move outright. }
+  SBX_SLOPE_SPEED_MIN = 0.72;
+
+  { HYBRID SDF TREE CANOPIES - the host mirrors every planted trunk anchor
+    into the tree record list; soft crowns render above intact trunks. A
+    tank driving over the anchor clears the record. }
+  SBX_TREES_MAX = 64;
 
 type
   { sukHeli = the player helicopter as a FULL RTS unit: it lives in the same
@@ -313,6 +340,40 @@ type
     the heightmap, pathfinding or unit weights. }
   TSbxDustPuff = record
     X, Y, Z, Radius, Age, MaxAge: Single;
+  end;
+
+  { One active point flash of the fixed 8-slot pool: position + radius
+    (voxel units) and colour + intensity. The host uploads the live slots
+    into uFlashPosRad / uFlashColInt every render frame. }
+  TSBXFlash = record
+    X, Y, Z, Radius: Single;      // posAndRadius (vec4)
+    R, G, B, Intensity: Single;   // colorAndIntensity (vec4)
+  end;
+
+  { One hybrid SDF tree anchor: the trunk / anchor cells stay real voxels;
+    the record feeds the soft SDF crown (radius, trunk height, sway phase,
+    palm flag) while the anchor column still stands. }
+  TSBXTree = record
+    X, Y, Z: Single;              // anchor base (voxel units)
+    CrownR: Single;               // crown radius (voxels)
+    TrunkH: Single;               // trunk height (voxels)
+    Phase: Single;                // wind sway phase offset
+    Palm: Boolean;                // leaning palm crown
+  end;
+
+  { Live settings of the Settings tab (page 2 of the right-hand
+    PageControl). The host owns the UI copy and applies the values to the
+    camera input and the shader uniforms every frame. }
+  TCommandSettings = record
+    InvertMouseX: Boolean;        // flip the orbit drag X axis
+    InvertMouseY: Boolean;        // flip the orbit drag Y axis
+    InvertWheelZoom: Boolean;     // flip the wheel zoom direction
+    CameraSpeed: Single;          // pan / orbit multiplier, 0.4 .. 1.6
+    ShowClouds: Boolean;           // drifting cloud puffs render
+    EnableFogOfWar: Boolean;      // fog of war dims the field
+    TimeOfDay: Single;            // 0.0 .. 24.0 hours
+    RenderStyle: Integer;         // 0 voxel, 1 brick, 2 clay
+    WeatherMode: Integer;         // 0 auto, 1 clear, 2 rain, 3 snow
   end;
 
   TSbxProjectile = record
@@ -435,14 +496,16 @@ type
     never resets the step counter. }
     DigHeldLast: Boolean;
     { Dig job of the current dig order: 0 = plain dig, 1 = HIDE HOLE (sets
-    InCover once the SBX_DIG_MAX_STEPS hollow is done), 2 = TUNNEL (digs
-    the 2x2 lane towards DigEndX/Z at DigTunY and ends on its own at the
-    end point). }
+    InCover once the SBX_DIG_MAX_STEPS hollow is done), 2 = TUNNEL (carves
+    the 3-wide standing lane towards DigEndX/Z at DigTunY and ends on its
+    own at the end point). }
     DigJob: Integer;
-    { TUNNEL parameters - DigTunY is the floor target column (DigStartY - 2,
-    i.e. the interior bottom cell sits at DigStartY - 1), DigEndX/Z the
-    line end the catling stops at. }
+    { TUNNEL parameters - DigTunY is the floor target column (DigStartY - 4,
+    giving four cells of standing clearance above the floor), DigStartX/Z
+    the anchor of the dig line, DigEndX/Z the line end the catling stops
+    at. The lane advances along the normalized DigStart -> DigEnd vector. }
     DigTunY: Integer;
+    DigStartX, DigStartZ: Single;
     DigEndX, DigEndZ: Integer;
     { True while the catling rests INSIDE its dug hide hole - it holds fire,
     stays hidden from enemy auto-acquisition and never moves until any new
@@ -458,6 +521,10 @@ type
     delta) - gates the walk animation and the track drops. }
     CurSpeed: Single;
     LastCX, LastCZ: Single;
+    { Terrain slope alignment: clamped pitch / roll angles (radians) of the
+    ground under the hull, eased toward the sampled target every tick and
+    uploaded to the SDF unit buffer (flying helis keep them at 0). }
+    Pitch2, Roll2: Single;
     { Position of the last track-mark drop (-1000 = none). }
     LastTrackX, LastTrackZ: Single;
     { T-1000 + RTS command state }
@@ -505,10 +572,17 @@ type
       feel a tiny breath inside one, tanks ignore them completely). }
     FSteamPuffs: TList<TSbxSteamPuff>;
     { Track marks + flat dust puffs (ring buffers, PURE render markers - the
-    host uploads them into the FX SSBO every render frame; they never touch
-    the heightmap or any unit state). }
+      host uploads them into the FX SSBO every render frame; they never touch
+      the heightmap or any unit state). }
     FTracks: TList<TSbxTrackMark>;
     FDust: TList<TSbxDustPuff>;
+    { Fixed pool of up to SBX_FLASH_MAX active point flashes. New flashes
+      reuse the weakest slot; intensity decays per tick inside UpdateFlashes. }
+    FFlashes: array[0..SBX_FLASH_MAX - 1] of TSBXFlash;
+    FFlashCount: Integer;
+    { Hybrid SDF tree anchors of the arena scatter (mirrored by the host on
+      every build; a crushed / collapsed anchor leaves the list). }
+    FTrees: TList<TSBXTree>;
 
     FHeli: TSbxHeli;
     { Heli record kept for the cockpit / minimap (respawn state and
@@ -526,6 +600,10 @@ type
     FOnlyBuildCleanup: Boolean; // pending enemy removal (run inside Update)
     FMortarPayload: Integer;  // 0 = blast, else SBX_MAT_* ball charge
     FBaseH: Integer;          // arena ground line (module cores sit on it)
+    { Per-side ground line: the dam arena raises the reservoir-side base
+    onto a dry shoreline terrace, so that half's modules and spawns use
+    their own ground height instead of the global arena line. }
+    FSideBaseH: array[0..1] of Integer;
     FModuleOK: array[0..1, 0..2] of Boolean;  // [side, module kind]
 
     { serial / cluster id allocators }
@@ -535,6 +613,14 @@ type
     FSelectedCount: Integer;   // units currently selected (box / click)
     FLastPathFound: Boolean;  // last move order produced a path?
     FLastPathLen: Integer;    // waypoints of that path (0 = none)
+
+    { Level progression: the level counter starts at 1 and advances each
+      time the whole enemy force of an arena is eliminated. VictoryTimer
+      counts the banner seconds down; FNextLevelPending tells the host to
+      rebuild the arena with a fresh seed once it reaches zero. }
+    FLevel: Integer;
+    FVictoryTimer: Single;
+    FNextLevelPending: Boolean;
 
     { enemy AI - spawn / attack / fire timers (no wall building) }
     FAISpawnT, FAIAttackT, FAIFireT: Single;
@@ -572,23 +658,41 @@ type
     ~2.2, tank ~3.8 voxels (the larger distance of a pair wins; helis are
     skipped, they fly above the battlefield). }
     function SeparationOf(U: TSbxUnit): Single;
-    { 1:1 mass-conserving dig step of a catling: removes one loose cell in
-    front and deposits the EXACT same material behind. Returns True when a
-    voxel was actually grabbed, and every success increments U.DigStepsDone
-    so the callers end the dig on their own after SBX_DIG_MAX_STEPS
-    steps. }
+    { Mass-conserving dig step of a catling: carves a rounded bowl-shaped
+    pit (circular radial footprint with a gently sloped stepped rim) in
+    front, or frees a covering cell over a nearby friendly buried tank.
+    Every freed cell deposits the EXACT same material 7..12 voxels behind
+    with a wide lateral scatter onto the lowest column of the drop zone.
+    Returns True when a voxel was actually grabbed, and every success
+    increments U.DigStepsDone so the callers end the dig on their own
+    after SBX_DIG_MAX_STEPS steps. }
     function TryCatlingDigStep(U: TSbxUnit): Boolean;
-    { One mass-conserving TUNNEL dig step - digs the 2x2 lane towards DigEnd
-    at the fixed tunnel height, deposits the grabbed voxel 1:1 behind / on
-    the rims and ends the order at DigEnd. }
+    { One mass-conserving TUNNEL dig step - carves the 3-wide standing lane
+    towards DigEnd at the fixed tunnel height, lines the bore ceiling and
+    side walls with wall shoring, deposits the grabbed voxel 1:1 behind /
+    on the rims and ends the order at DigEnd. }
     function TryCatlingTunnelStep(U: TSbxUnit): Boolean;
+    { A driving tank clears wood / plant cells in its hull band (walls
+    hold) and spawns dust puffs, so small trees are run over. }
+    procedure CrushTreesUnderTank(U: TSbxUnit);
     { Drops one oriented track streak into the ring buffer. }
     procedure DropTrackMark(X, Z, DirX, DirZ, Width: Single);
     { Drops one flat ground dust puff marker (visual only). }
     procedure DropDustPuff(X, Y, Z, Radius, MaxAge: Single);
     { Ages the track marks + dust puffs of the ring buffers (record updates
-    always through a LOCAL variable copy). }
+      always through a LOCAL variable copy). }
     procedure UpdateFx(Dt: Single);
+    { Flash pool: spawns a short-lived radial light into the weakest slot
+      and decays every live intensity by SBX_FLASH_DECAY per tick. }
+    procedure SpawnFlash(X, Y, Z, Radius, R, G, B, Intensity: Single);
+    procedure UpdateFlashes;
+    { Terrain slope alignment: samples the ground heights ahead / behind /
+      left / right of the unit along its heading, clamps the derived pitch /
+      roll to SBX_SLOPE_MAX_ANG and eases the unit's angles toward them.
+      Returns the uphill speed factor (1.0 flat .. SBX_SLOPE_SPEED_MIN steep)
+      and reports a blocking cliff in Cliff. }
+    procedure UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single;
+      out Cliff: Boolean);
     { The controlled catling vomits a short MAT_ACID burst in front. }
     procedure VomitAcidAt(U: TSbxUnit);
     { Steam puff markers: registered when our water charge flashes on hot
@@ -600,6 +704,10 @@ type
     procedure KillUnit(U: TSbxUnit; BlastForce: Integer);
     procedure RemoveUnitClean(U: TSbxUnit);
     procedure BeginBattle;
+    { Victory watch: starts the banner countdown once every enemy unit
+      (ground and air alike) plus every enemy structure is gone while at
+      least one enemy existed during the match. }
+    procedure UpdateVictory(Dt: Single);
     function CountTeam(Enemy: Boolean): Integer;
     function PlayerBaseX: Integer;
     function EnemyBaseX: Integer;
@@ -620,6 +728,11 @@ type
     function GetTrackCount: Integer;
     function GetDust(Index: Integer): TSbxDustPuff;
     function GetDustCount: Integer;
+    { Flash pool + tree anchors, read by the host per frame. }
+    function GetFlash(Index: Integer): TSBXFlash;
+    function GetFlashCount: Integer;
+    function GetTree(Index: Integer): TSBXTree;
+    function GetTreeCount: Integer;
     function GetStampClear(Index: Integer): TSBXStamp;
     function GetStampClearCount: Integer;
     function GetStampWrite(Index: Integer): TSBXStamp;
@@ -645,12 +758,20 @@ type
     procedure UpdateModules;
     function ModulePos(Side: Integer; Kind: TSbxModuleKind; out CX, CZ: Integer): Boolean;
 
+    { Registers / removes hybrid SDF tree anchors (host mirrors the list). }
+    procedure AddTree(const T: TSBXTree);
+    procedure ClearTrees;
+    function TreeAt(X, Z: Integer): Integer;
+
     { World / terrain plumbing }
     procedure SetWorld(W, H, D: Integer);
     procedure SetHeightmap(const Data: TBytes; Valid: Boolean);
     { Surface material map of the topmost voxel (bulk-matter checks) }
     procedure SetSurfaceMap(const Data: TBytes; Valid: Boolean);
     procedure SetArenaGround(ABaseH: Integer);
+    { Per-half ground line of the dam arena shoreline terrace. }
+    procedure SetSideGround(ASide: Integer; ABaseH: Integer);
+    function SideBaseH(ASide: Integer): Integer;
     procedure SetOnlyBuild(Value: Boolean);
     procedure RemoveEnemyArmy;
 
@@ -678,11 +799,11 @@ type
     the hollow is done every catling sets InCover := True and rests calmly
     inside. TY is the picked surface height (informational - the hole is
     dug relative to the catling's own standing level).
-    OrderSelectedDigTunnel (drag): walk to DigStart first, then dig the 2x2
-    lane along the line to DigEnd at the fixed tunnel height DigStartY - 1
-    (1:1 sand deposition behind / on the rims); the order ends ON ITS OWN at
-    DigEnd (DigOrder := False, csIdle). EY is the picked end surface height
-    (informational - the stop is XZ based).
+    OrderSelectedDigTunnel (drag): walk to DigStart first, then carve the
+    3-wide standing lane along the line to DigEnd at the fixed tunnel
+    height DigStartY - 4 (1:1 spoil deposition behind / on the rims); the
+    order ends ON ITS OWN at DigEnd (DigOrder := False, csIdle). EY is the
+    picked end surface height (informational - the stop is XZ based).
     AnySelectedCatlingDigging reports the state for the HUD highlight. }
     procedure OrderSelectedDigHole(TX, TY, TZ: Integer);
     procedure OrderSelectedDigTunnel(SX, SY, SZ, EX, EY, EZ: Integer);
@@ -745,6 +866,12 @@ type
     property TrackCount: Integer read GetTrackCount;
     property Dust[Index: Integer]: TSbxDustPuff read GetDust;
     property DustCount: Integer read GetDustCount;
+    { Active point flashes + tree anchors (uploaded by the host into the
+      flash uniforms / tree SSBO of SRC_RENDER every frame). }
+    property Flashes[Index: Integer]: TSBXFlash read GetFlash;
+    property FlashCount: Integer read GetFlashCount;
+    property Trees[Index: Integer]: TSBXTree read GetTree;
+    property TreeCount: Integer read GetTreeCount;
     property StampClears[Index: Integer]: TSBXStamp read GetStampClear;
     property StampClearCount: Integer read GetStampClearCount;
     property StampWrites[Index: Integer]: TSBXStamp read GetStampWrite;
@@ -772,6 +899,11 @@ type
     property OnlyBuild: Boolean read FOnlyBuild;
     { Ground line of the arena (module cores are placed on top of it) }
     property ArenaGround: Integer read FBaseH;
+    { Level progression: the completed level counter (banner text), the
+      remaining banner seconds and the arena rebuild request flag. }
+    property Level: Integer read FLevel;
+    property VictoryTimer: Single read FVictoryTimer;
+    property NextLevelPending: Boolean read FNextLevelPending;
   end;
 
 implementation
@@ -831,6 +963,8 @@ begin
   DigHeldLast := False;     // dig input edge starts released
   DigJob := 0;              // no dig job / plain dig
   DigTunY := 0;
+  DigStartX := 0;
+  DigStartZ := 0;
   DigEndX := 0;
   DigEndZ := 0;
   InCover := False;         // not hiding at spawn
@@ -841,6 +975,8 @@ begin
   CurSpeed := 0;            // measured speed starts at rest
   LastCX := 0;
   LastCZ := 0;
+  Pitch2 := 0;              // slope alignment starts level
+  Roll2 := 0;
   LastTrackX := -1000;      // no track mark dropped yet
   LastTrackZ := -1000;
   if Kind = sukTank then
@@ -1002,16 +1138,23 @@ begin
   { track marks + dust puffs (pure render ring buffers) }
   FTracks := TList<TSbxTrackMark>.Create;
   FDust := TList<TSbxDustPuff>.Create;
+  { hybrid SDF tree anchors of the current arena }
+  FTrees := TList<TSBXTree>.Create;
+  FFlashCount := 0;
 
   FOnlyBuild := False;
   FMortarPayload := 0;      // Blast is the default mortar charge
   FNextSerial := 1;
   FControlledUnitIdx := -1; // start in the normal RTS camera mode
+  FLevel := 1;              // level counter starts at the first arena
+  FVictoryTimer := 0;
+  FNextLevelPending := False;
   SetWorld(96, 64, 96);
 end;
 
 destructor TSandboxGame.Destroy;
 begin
+  FTrees.Free;
   FDust.Free;
   FTracks.Free;
   FDugCells.Free;
@@ -1047,6 +1190,8 @@ begin
   FSelectedCount := 0;
   FLastPathFound := False;
   FLastPathLen := 0;
+  FVictoryTimer := 0;       // a rebuilt arena starts without a banner
+  FNextLevelPending := False;
   FUnits.Clear;
   FProjectiles.Clear;
   FBlasts.Clear;
@@ -1058,6 +1203,8 @@ begin
   FDugCells.Clear;    // pending dig holes of the previous world are void
   FTracks.Clear;       // no track mark survives a world reset
   FDust.Clear;         // no dust puff survives a world reset
+  FTrees.Clear;        // the tree anchors of the old arena are void
+  FFlashCount := 0;    // no flash survives a world reset
   FControlledUnitIdx := -1; // the reset removed the controlled unit too
   // Ground line of the arena until the host reports the real value
   // (SetArenaGround); tall worlds keep room for trenches and tunnels below.
@@ -1065,6 +1212,10 @@ begin
     FBaseH := 56
   else
     FBaseH := Max(8, FGridH div 5);
+  // both halves start on the shared ground line (SetSideGround lifts one
+  // half again on dam arenas)
+  FSideBaseH[0] := FBaseH;
+  FSideBaseH[1] := FBaseH;
   for S := 0 to 1 do
     for K := 0 to 2 do
       FModuleOK[S][K] := False;
@@ -1125,6 +1276,29 @@ begin
     FBaseH := 56
   else
     FBaseH := Max(8, FGridH div 5);
+  // both halves start on the shared arena ground line
+  FSideBaseH[0] := FBaseH;
+  FSideBaseH[1] := FBaseH;
+end;
+
+{ Ground line of ONE half of the field. The dam arena raises the
+  reservoir-side half onto its dry shoreline terrace (DamWaterY + 2), so
+  that side's modules, silo and spawn gates follow the terrace top while
+  the other half keeps the global arena line. }
+procedure TSandboxGame.SetSideGround(ASide: Integer; ABaseH: Integer);
+begin
+  if (ASide < 0) or (ASide > 1) then
+    Exit;
+  if ABaseH > 0 then
+    FSideBaseH[ASide] := Min(ABaseH, FGridH - 6);
+end;
+
+function TSandboxGame.SideBaseH(ASide: Integer): Integer;
+begin
+  if (ASide < 0) or (ASide > 1) then
+    Result := FBaseH
+  else
+    Result := FSideBaseH[ASide];
 end;
 
 function TSandboxGame.ModulePos(Side: Integer; Kind: TSbxModuleKind;
@@ -1155,13 +1329,15 @@ begin
   Result := ModulePos(Side, Kind, CX, CZ);
   if not Result then
     Exit;
+  // module cores sit on their own half's ground line (the dam arena raises
+  // the reservoir-side half onto the shoreline terrace)
   case Kind of
     smkMortar:
       { The mortar function lives in the ROCKET SILO (see SiloPos /
     SiloIntact, a single mtWall anchor voxel). The core level reports the
-    anchor cell height (BaseH + 1); ModuleIntact(smkMortar) itself IS
+    anchor cell height (side ground + 1); ModuleIntact(smkMortar) itself IS
     SiloIntact. }
-      CY := FBaseH + SBX_SILO_ANCHOR_DY;
+      CY := SideBaseH(Side) + SBX_SILO_ANCHOR_DY;
     smkRamp:
     begin
       // centre of the highest ramp step, rising towards the battlefield
@@ -1169,10 +1345,10 @@ begin
         CX := CX + 4
       else
         CX := CX - 4;
-      CY := FBaseH + 3;
+      CY := SideBaseH(Side) + 3;
     end;
   else
-    CY := FBaseH + 3;     // top of the pad beacon pillar
+    CY := SideBaseH(Side) + 3;     // top of the pad beacon pillar
   end;
 end;
 
@@ -1186,10 +1362,10 @@ end;
     pure render SDF (evalSiloSDF in uSkiaCatlingCommando3DShaders.pas). }
 function TSandboxGame.SiloPos(Side: Integer; out CX, CY, CZ: Integer): Boolean;
 begin
-  Result := ModulePos(Side, smkMortar, CX, CZ) and (FBaseH >= 1);
+  Result := ModulePos(Side, smkMortar, CX, CZ) and (SideBaseH(Side) >= 1);
   if not Result then
     Exit;
-  CY := FBaseH;
+  CY := SideBaseH(Side);
 end;
 
 { Operational state of the rocket silo. The WHOLE silo is one anchor
@@ -1791,6 +1967,9 @@ begin
   B.Radius := Radius;
   B.Force := Force;
   FBlasts.Add(B);
+  { Radial explosion flash: warm orange core, intensity scales with force. }
+  SpawnFlash(B.VX, B.VY, B.VZ, 3.0 + Radius * 0.8,
+    1.0, 0.62, 0.24, Min(2.0, 0.8 + Force * 0.12));
 end;
 
 { Carves an explosion sphere out of every unit footprint mask (the GPU
@@ -1885,6 +2064,8 @@ begin
   P.Life := 2.5;
   P.Age := 0;   // freshly launched (grace clock starts at 0)
   FProjectiles.Add(P);
+  { Muzzle flash at the barrel mouth: short bright white-yellow pop. }
+  SpawnFlash(P.X, P.Y, P.Z, 1.6, 1.0, 0.92, 0.70, 0.9);
 end;
 
 { Mortar / AI shell with a clean throw parabola to the target (fixed
@@ -1898,7 +2079,7 @@ procedure TSandboxGame.FireArc(OX, OY, OZ, TX, TY, TZ: Single;
   AKind: TSbxProjKind; Enemy: Boolean);
 var
   P: TSbxProjectile;
-  T, GroundY, LiftY: Single;
+  T, GroundY, LiftY, VY0, VY1: Single;
 begin
   if AKind = pkEnemyShell then
     T := 3.0
@@ -1909,6 +2090,14 @@ begin
   GroundY := HeightAt(Round(EnsureRange(OX, 1, FGridW - 2)),
     Round(EnsureRange(OZ, 1, FGridZ - 2)));
   LiftY := Max(GroundY + 4.0, OY);
+  { Arc ceiling: the apex of the free parabola stays at or below
+    FGridH - 3 so shots stay inside the visible sky volume. When the free
+    vertical velocity would crest above that line it is capped to the
+    value whose parabola touches the line exactly; the horizontal motion
+    and the flight time stay untouched, so long-range arcs flatten
+    proportionally. }
+  VY0 := (TY - LiftY) / T + 0.5 * SBX_GRAV_MORTAR * T;
+  VY1 := Min(VY0, Sqrt(2.0 * SBX_GRAV_MORTAR * Max(FGridH - 3.0 - LiftY, 0.0)));
   P.Kind := AKind;
   P.Enemy := Enemy;
   P.X := OX;
@@ -1916,10 +2105,11 @@ begin
   P.Z := OZ;
   { clean arc exactly onto the target: the vertical velocity solves the
     lifted start point, so the shell rises first, crests, and lands exactly
-    on the aimed crosshair column (TY / the target surface). }
+    on the aimed crosshair column (TY / the target surface); a capped arc
+    flies flatter and reaches the ground later on the same column line. }
   P.VX := (TX - OX) / T;
   P.VZ := (TZ - OZ) / T;
-  P.VY := (TY - LiftY) / T + 0.5 * SBX_GRAV_MORTAR * T;
+  P.VY := VY1;
   P.Life := T + 1.5;
   P.Age := 0;
   FProjectiles.Add(P);
@@ -2000,7 +2190,7 @@ end;
   SDFs and stamp nothing.
 
   TANKS (T-1000 reflow): every surviving voxel becomes id-tagged
-  Wood/Gunpowder debris that carries the unit's cluster id and a knockback
+  Wood/team-armor debris that carries the unit's cluster id and a knockback
   velocity - voxels with a small velocity stay near the site, the rest
   flies off and is tracked as loose parts. After the settling pause the
   wreck field reforms an emergency tank from the near pile (UpdateWrecks). }
@@ -2046,11 +2236,12 @@ begin
             if U.Kind = sukTank then
             begin
               // every tank voxel becomes id-tagged debris with a knockback
-              // impulse; the material mix keeps the wreck flammable
+              // impulse; the armor / wood mix keeps the wreck inert and
+              // visible on the ground
               if (I mod 3) = 0 then
                 S.Mat := SBX_MAT_WOOD
               else
-                S.Mat := SBX_MAT_POWDER;
+                S.Mat := TeamArmor;
               Vel := 1 + Trunc(SBXRnd * Max(3, Min(10, BlastForce + 2)));
               S.Vel := Vel;
               S.Payload := False;
@@ -2091,6 +2282,8 @@ begin
             // impulse (vel 1..3); the SRC_UNITS pass only drops it into
             // free / liquid cells, and the PLAN falling-armor rule lets it
             // trickle down until it rests on the sand around the wreck.
+            // The cube carries the unit's cluster lineage, so the reform
+            // sweep gathers the armor fragments back into the tank.
             if DebrisLeft > 0 then
             begin
               Dec(DebrisLeft);
@@ -2102,7 +2295,7 @@ begin
               S.Mat := TeamArmor;
               S.Vel := 1 + Trunc(SBXRnd * 3);
               S.Payload := False;
-              S.ClusterID := 0;
+              S.ClusterID := U.ClusterID;
               S.DebrisClear := False;
               FWrites.Add(S);
             end;
@@ -2119,7 +2312,7 @@ begin
       S.Mat := TeamArmor;
       S.Vel := 1 + Trunc(SBXRnd * 3);
       S.Payload := False;
-      S.ClusterID := 0;
+      S.ClusterID := U.ClusterID;
       S.DebrisClear := False;
       FWrites.Add(S);
     end;
@@ -2148,6 +2341,8 @@ begin
   end;
   U.Dying := True;
   U.Selected := False;
+  { Burning wreck glow: a longer warm fire flash over the wreck site. }
+  SpawnFlash(U.CX, U.BaseY + 1.0, U.CZ, 4.0, 1.0, 0.45, 0.12, 1.4);
   { The directly controlled unit died - hand control back to the RTS camera
     at once (FControlledUnitIdx would point at a dying list entry). }
   if (FControlledUnitIdx >= 0) and (FControlledUnitIdx < FUnits.Count)
@@ -2159,6 +2354,7 @@ procedure TSandboxGame.SpawnUnit(AKind: TSbxUnitKind; AIsEnemy: Boolean;
   AX, AZ: Integer);
 var
   U: TSbxUnit;
+  SideH: Integer;
 begin
   U := TSbxUnit.Create(AKind, AIsEnemy);
   U.Serial := FNextSerial;
@@ -2170,10 +2366,13 @@ begin
   U.LastCZ := U.CZ;
   if AKind = sukHeli then
   begin
-    // heli unit: hover at BaseH + 10 over the spawn column (never
-    // derived from the live heightmap - calm start).
-    U.BaseY := EnsureRange(FBaseH, 1, FGridH - 10);
-    U.PosY := EnsureRange(FBaseH + SBX_HELI_HOVER, 4, FGridH - 6);
+    // heli unit: hover at the half's ground line + 10 over the spawn
+    // column (never derived from the live heightmap - calm start). The
+    // dam arena's shoreline terrace lifts the reservoir-side hover with
+    // its ground, so the heli never spawns inside the terrace bank.
+    SideH := SideBaseH(Ord(AIsEnemy));
+    U.BaseY := EnsureRange(SideH, 1, FGridH - 10);
+    U.PosY := EnsureRange(SideH + SBX_HELI_HOVER, 4, FGridH - 6);
   end
   else
   begin
@@ -2215,8 +2414,10 @@ var
     no other unit stands within the lateral separation distance. }
   function SpawnColumnFree(X, Z: Integer): Boolean;
   begin
+    { The height band follows the half's own ground line: on dam arenas the
+    reservoir-side terrace accepts its own spawn height. }
     Result := Walkable(X, Z)
-      and (Abs(HeightAt(X, Z) - FBaseH) <= 6)
+      and (Abs(HeightAt(X, Z) - SideBaseH(Ord(AIsEnemy))) <= 6)
       and ((not FSurfaceValid) or (FSurface[X + FGridW * Z] <> SBX_MAT_WALL))
       and (not OccupiedByUnit(X, Z, Sep));
   end;
@@ -2411,7 +2612,13 @@ var
   Sep: Single;   // per-kind lateral separation distance
   AX, AZ, MVX, MVZ, MVLen: Single;
   NY: Integer;
+  SlopeF: Single;    // uphill speed factor of the slope alignment
+  CliffBlk: Boolean; // cliff ahead blocks the move
+  SlopeF2: Single;   // slope factor of the controlled unit
+  Cliff2: Boolean;   // cliff flag of the controlled unit
 begin
+  SlopeF2 := 1.0;
+  Cliff2 := False;
   for I := 0 to FUnits.Count - 1 do
   begin
     U := FUnits[I];
@@ -2423,6 +2630,11 @@ begin
       U.ChaseT := U.ChaseT - Dt;
     if not FHeightValid then
       Continue;
+
+    { A driving tank runs over small trees: wood / plant cells in the hull
+      band give way with dust puffs, walls always hold. }
+    if (U.Kind = sukTank) and (U.CurSpeed > SBX_TRACK_MIN_SPEED) then
+      CrushTreesUnderTank(U);
 
     // ---- the DIRECTLY CONTROLLED unit only does terrain follow ------------
     // (WASD owns its movement; targeting and path walking stay off so the
@@ -2459,6 +2671,8 @@ begin
           U.StampDirty := True;
         end;
         U.PosY := U.BaseY;
+        // controlled ground units hug the slope too
+        UpdateUnitSlope(U, SlopeF2, Cliff2);
       end;
       Dec(U.Refresh);
       if U.Refresh <= 0 then
@@ -2671,11 +2885,24 @@ begin
         MVLen := Hypot(MVX, MVZ);
         if MVLen > 0.001 then
         begin
-          U.CX := U.CX + (MVX / MVLen) * U.Speed * Dt;
-          U.CZ := U.CZ + (MVZ / MVLen) * U.Speed * Dt;
-          U.CX := EnsureRange(U.CX, 1.5, FGridW - 2.5);
-          U.CZ := EnsureRange(U.CZ, 1.5, FGridZ - 2.5);
-        end;
+          { Terrain slope alignment: ease the hull onto the sampled ground
+            angles, slow the uphill drive and block cliff steps. }
+          UpdateUnitSlope(U, SlopeF, CliffBlk);
+          if CliffBlk then
+          begin
+            // vertical cliff above the step height: the move is refused
+            U.DesiredAngle := U.Angle + 0.6;
+          end
+          else
+          begin
+            U.CX := U.CX + (MVX / MVLen) * U.Speed * SlopeF * Dt;
+            U.CZ := U.CZ + (MVZ / MVLen) * U.Speed * SlopeF * Dt;
+            U.CX := EnsureRange(U.CX, 1.5, FGridW - 2.5);
+            U.CZ := EnsureRange(U.CZ, 1.5, FGridZ - 2.5);
+          end;
+        end
+        else
+          UpdateUnitSlope(U, SlopeF, CliffBlk);
       end;
     end;
 
@@ -2866,8 +3093,13 @@ begin
       P.Y := P.Y + P.VY * Step;
       P.Z := P.Z + P.VZ * Step;
       P.VY := P.VY - Grav * Step;
+      { An airborne missile that rises past the grid top keeps flying along
+        its ballistic arc: the ceiling is not a detonation wall, the shell
+        detonates only on a solid terrain / unit impact or when it descends
+        back below ground level. The side walls and the floor stay hard
+        bounds - a shell that leaves them is gone for good. }
       if (P.X < 1) or (P.X > FGridW - 2) or (P.Z < 1) or (P.Z > FGridZ - 2)
-        or (P.Y < 1) or (P.Y > FGridH - 2) then
+        or (P.Y < 1) then
       begin
         { During the launch grace the box walls of the launch area do not
           detonate a mortar either - only the hard world bounds (handled
@@ -2876,6 +3108,14 @@ begin
           grace-protected ones. }
         Hit := True;
         Break;
+      end;
+      if P.Y > FGridH - 1 then
+      begin
+        { Ceiling clearance: the arc apex may crest above the box on
+          clamped long-range shots - the flight continues without a
+          detonation until the shell descends into the box again. }
+        FProjectiles[I] := P;
+        Continue;
       end;
       GY := HeightAt(Round(P.X), Round(P.Z));
       { LAUNCH GRACE - during the first SBX_MORTAR_GRACE seconds after the
@@ -2940,12 +3180,14 @@ begin
       // (BaseH + 10), never from the live heightmap - a stale / blasted
       // heightmap value can neither destroy it on spawn nor trap it in a
       // respawn loop. BaseY of the base column is flat sand (the preset
-      // builds no platforms there), so this is always clear air.
+      // builds no platforms there), so this is always clear air. The
+      // player-side ground line carries the dam terrace height when the
+      // player base stands on the reservoir bank.
       FHeli.Alive := True;
       FHeli.HP := FHeli.MaxHP;
       FHeli.X := PlayerBaseX;
       FHeli.Z := FGridZ * 0.5;
-      FHeli.Y := EnsureRange(FBaseH + 10, 4, FGridH - 6);
+      FHeli.Y := EnsureRange(SideBaseH(0) + 10, 4, FGridH - 6);
       FHeli.VelX := 0;
       FHeli.VelZ := 0;
       FHeli.VelY := 0;
@@ -3205,6 +3447,49 @@ begin
   end;
 end;
 
+{ A driving tank clears the tree cells in its hull band (BaseY .. BaseY+3):
+  every wood / plant column over the tracks is freed through FDugCells and
+  puffs dust, so tanks run over small trees. Wall columns always hold, and
+  the canopy above the cleared trunk drops through the falling-plant rule. }
+procedure TSandboxGame.CrushTreesUnderTank(U: TSbxUnit);
+const
+  CRUSH: array[0..1] of Integer = (SBX_MAT_WOOD, SBX_MAT_PLANT);
+var
+  X, Z, Y, Q, TopY, TI: Integer;
+  Dug: TSBXDugCell;
+begin
+  if (U = nil) or U.Dying or (not FHeightValid) or (not FSurfaceValid) then
+    Exit;
+  for X := Round(U.CX) - 2 to Round(U.CX) + 2 do
+    for Z := Round(U.CZ) - 2 to Round(U.CZ) + 2 do
+    begin
+      if (X < 1) or (X > FGridW - 2) or (Z < 1) or (Z > FGridZ - 2) then
+        Continue;
+      for Q := 0 to 1 do
+        if FSurface[X + FGridW * Z] = CRUSH[Q] then
+        begin
+          TopY := HeightAt(X, Z);
+          if TopY < U.BaseY then
+            Continue;   // tree stands below the tracks
+          for Y := U.BaseY to Min(TopY, U.BaseY + 3) do
+          begin
+            Dug.X := X;
+            Dug.Y := Y;
+            Dug.Z := Z;
+            FDugCells.Add(Dug);
+          end;
+          { A crushed trunk anchor also removes the soft SDF crown above
+            it (the falling-plant rule collapses the voxel canopy). }
+          TI := TreeAt(X, Z);
+          if TI >= 0 then
+            FTrees.Delete(TI);
+          DropDustPuff(X + 0.5, U.BaseY + 1.2, Z + 0.5,
+            1.6 + SBXRnd, 0.9 + SBXRnd * 0.5);
+          Break;
+        end;
+    end;
+end;
+
 { LATERAL XZ SEPARATION of all living ground units - the standing
   companion of the avoidance steering in UpdateUnits. Every unit that sits
   closer than the per-kind minimum distance (catling ~2.2 / tank ~3.8
@@ -3274,25 +3559,86 @@ end;
   CATLING 1:1 DIG
 ============================================================================= }
 
-{ One mass-conserving dig step of a catling: every 4..6 ticks ONE loose
-  cell in front of / below the catling is removed from the grid and the
-  EXACT same material id is deposited behind the catling (offset -Fwd*2,
-  optionally +-1 sideways, stacked from the ground up), so real sand heaps
-  grow behind the digger while the tunnel in front deepens - no voxel is
-  ever created or destroyed. Wood digs slower (every 2nd step fails). The
-  dug cell is freed with an air paint command (AddDigEmptyCmd travels to
-  the host through the Walls command channel as an empty box), the heap
-  behind is written as a payload stamp so it lands even in water. Returns
-  True when a voxel was actually grabbed and increments U.DigStepsDone -
-  the dig callers end the order on their own once the counter reaches
-  SBX_DIG_MAX_STEPS (small hollow, then rest). }
+{ One mass-conserving dig step of a catling: a rounded bowl-shaped pit
+  (circular radial footprint with a gently sloped stepped rim) is carved
+  in front, or a covering cell over a nearby friendly buried tank is
+  freed. Every freed cell deposits the EXACT same material id 7..12
+  voxels behind the catling with a wide -5..+5 lateral scatter onto the
+  lowest column of the drop zone, so real spoil mounds spread flat and
+  well clear of the hole - no voxel is ever created or destroyed. Wood
+  digs slower (every 2nd step fails). The dug cells are freed with eraser
+  commands (AddDigEmptyCmd travels to the host through the Walls command
+  channel as a 1x1x1 box), the heap behind is written as a payload stamp
+  so it lands even in water. Returns True when a voxel was actually
+  grabbed and increments U.DigStepsDone - the dig callers end the order
+  on their own once the counter reaches SBX_DIG_MAX_STEPS (small hollow,
+  then rest). }
 function TSandboxGame.TryCatlingDigStep(U: TSbxUnit): Boolean;
 var
-  FwdX, FwdZ: Single;
-  FX, FY, FZ, BX, BZ, LX, LY, LZ, K, Tries: Integer;
+  FwdX, FwdZ, PerpX, PerpZ: Single;
+  FX, FY, FZ, LX, LY, LZ, K, Tries: Integer;
   S: TSBXStamp;
   Dug: TSBXDugCell;
   DigMat: Integer;
+  BT, T: TSbxUnit;
+  BD, BestD: Single;
+  BX, BZ, BestY, BestMat: Integer;
+  { Bowl carve state: freed cell count, ring cell coordinates, rim level. }
+  BowlN, RX, RY, RZ, RimY: Integer;
+
+  { Drops the grabbed material 7..12 voxels behind the catling with a wide
+    -5..+5 lateral scatter, preferring the lowest column of the drop zone
+    so the spoil spreads into a low natural mound instead of a tall wall. }
+  function DepositSpoil(AMat: Integer): Boolean;
+  var
+    TryK, BBK, BLat, WX, WZ, WY, BestX, BestZ, BestH: Integer;
+  begin
+    Result := False;
+    for TryK := 0 to 5 do
+    begin
+      BBK := 7 + Trunc(SBXRnd * 6);        // 7..12 voxels behind
+      BLat := Trunc(SBXRnd * 11) - 5;      // -5..+5 lateral scatter
+      WX := Round(U.CX - FwdX * BBK + PerpX * BLat);
+      WZ := Round(U.CZ - FwdZ * BBK + PerpZ * BLat);
+      if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2) then
+        Continue;
+      { Pick the lowest neighbouring column inside the drop zone so the
+        voxel lands on the floor of the local dip and the heap grows
+        sideways into a low mound. }
+      BestX := WX;
+      BestZ := WZ;
+      BestH := HeightAt(WX, WZ);
+      for BLat := -1 to 1 do
+      begin
+        WX := BestX + Trunc(PerpX * BLat);
+        WZ := BestZ + Trunc(PerpZ * BLat);
+        if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2) then
+          Continue;
+        if HeightAt(WX, WZ) < BestH then
+        begin
+          BestH := HeightAt(WX, WZ);
+          BestX := WX;
+          BestZ := WZ;
+        end;
+      end;
+      // deposit on top of the lowest heap column of the drop zone
+      WY := Max(1, BestH + 1);
+      if WY > FGridH - 3 then
+        Continue;
+      S.X := BestX;
+      S.Y := WY;
+      S.Z := BestZ;
+      S.Mat := AMat;
+      S.Vel := 0;
+      S.Payload := True;     // lands in empty cells, displaces liquids/gases
+      S.ClusterID := 0;
+      S.DebrisClear := False;
+      FWrites.Add(S);
+      Result := True;
+      Exit;
+    end;
+  end;
+
 begin
   Result := False;   // nothing grabbed until the very last deposit succeeds
   if (U = nil) or (U.Dying) or (U.Kind <> sukSoldier) then
@@ -3306,10 +3652,92 @@ begin
     (SBX_DIG_INTERVAL_MAX - SBX_DIG_INTERVAL_MIN + 1));
   FwdX := Cos(U.Angle);
   FwdZ := Sin(U.Angle);
+  PerpX := -FwdZ;
+  PerpZ := FwdX;
+  { A friendly buried tank within 5 voxels owns the shovel: the catling
+    faces the tank and clears the covering cells of its footprint one per
+    step until the tank drives again. }
+  BT := nil;
+  BestD := 5.0;
+  for K := 0 to FUnits.Count - 1 do
+  begin
+    T := FUnits[K];
+    if (T = U) or T.Dying or T.IsEnemy or (T.Kind <> sukTank)
+      or (not T.Buried) then
+      Continue;
+    BD := Hypot(T.CX - U.CX, T.CZ - U.CZ);
+    if BD < BestD then
+    begin
+      BestD := BD;
+      BT := T;
+    end;
+  end;
+  if BT <> nil then
+  begin
+    U.DesiredAngle := ArcTan2(BT.CZ - U.CZ, BT.CX - U.CX);
+    // shovel the highest diggable covering column over the hull box
+    LX := -1;
+    BestY := 0;
+    BestMat := 0;
+    for BX := Round(BT.CX) - 2 to Round(BT.CX) + 2 do
+      for BZ := Round(BT.CZ) - 2 to Round(BT.CZ) + 2 do
+      begin
+        if (BX < 1) or (BX > FGridW - 2) or (BZ < 1) or (BZ > FGridZ - 2) then
+          Continue;
+        LY := HeightAt(BX, BZ);
+        if (LY < BT.BaseY + BT.FH - 1) or (LY >= FGridH - 1) then
+          Continue;   // column does not cover the hull
+        DigMat := 0;
+        if FSurface[BX + FGridW * BZ] = SBX_MAT_SAND then
+          DigMat := SBX_MAT_SAND
+        else if FSurface[BX + FGridW * BZ] = SBX_MAT_SALT then
+          DigMat := SBX_MAT_SALT
+        else if FSurface[BX + FGridW * BZ] = SBX_MAT_POWDER then
+          DigMat := SBX_MAT_POWDER
+        else if FSurface[BX + FGridW * BZ] = SBX_MAT_SOIL then
+          DigMat := SBX_MAT_SOIL
+        else if FSurface[BX + FGridW * BZ] = SBX_MAT_PLANT then
+          DigMat := SBX_MAT_PLANT
+        else if FSurface[BX + FGridW * BZ] = SBX_MAT_WOOD then
+          DigMat := SBX_MAT_WOOD;
+        if (DigMat <> 0) and (LY > BestY) then
+        begin
+          BestY := LY;
+          LX := BX;
+          LZ := BZ;
+          BestMat := DigMat;
+        end;
+      end;
+    if BestMat = SBX_MAT_WOOD then
+    begin
+      if (FTick and 1) = 0 then
+        Exit;   // wood cover resists every second dig interval
+    end;
+    if BestMat <> 0 then
+    begin
+      if DepositSpoil(BestMat) then
+      begin
+        // free the dug cover cell (host eraser command - 1:1 mass stays
+        // conserved)
+        Dug.X := LX;
+        Dug.Y := BestY;
+        Dug.Z := LZ;
+        FDugCells.Add(Dug);
+        { One SUCCESSFUL grab step done - the caller ends the dig order on
+          its own once DigStepsDone reaches SBX_DIG_MAX_STEPS. }
+        Inc(U.DigStepsDone);
+        { A small flat dust veil at the dig face (visual only). }
+        DropDustPuff(LX + 0.5, BestY + 0.8, LZ + 0.5, 1.2, 0.9 + SBXRnd * 0.5);
+        Result := True;
+      end;
+      Exit;
+    end;
+    // cover undiggable or already gone: the regular front dig continues
+  end;
   // forward dig candidates (Fwd*2, BaseY-1), (Fwd*2, BaseY-2), (Fwd*1, -2):
   // a column counts as diggable when its surface is loose bulk (sand/salt/
-  // gunpowder; wood only every 2nd attempt) and its top sits at or above
-  // the dig level - the heightmap says the matter is really there.
+  // gunpowder/soil/plant; wood only every 2nd attempt) and its top sits at
+  // or above the dig level - the heightmap says the matter is really there.
   Tries := 0;
   DigMat := 0;
   FX := 0;
@@ -3335,6 +3763,10 @@ begin
       DigMat := SBX_MAT_SALT
     else if FSurface[LX + FGridW * LZ] = SBX_MAT_POWDER then
       DigMat := SBX_MAT_POWDER
+    else if FSurface[LX + FGridW * LZ] = SBX_MAT_SOIL then
+      DigMat := SBX_MAT_SOIL
+    else if FSurface[LX + FGridW * LZ] = SBX_MAT_PLANT then
+      DigMat := SBX_MAT_PLANT
     else if FSurface[LX + FGridW * LZ] = SBX_MAT_WOOD then
       DigMat := SBX_MAT_WOOD;
     if DigMat <> 0 then
@@ -3348,74 +3780,75 @@ begin
     Exit;
   if (DigMat = SBX_MAT_WOOD) and ((FTick and 1) = 0) then
     Exit; // wood resists: only every second dig interval bites
-  { 1:1 mass conservation: the very same material id is dropped behind the
-    catling (-Fwd*2), stacked from the ground up, optionally +-1 sideways,
-    so a real sand heap grows behind the digger. }
-  BX := Round(U.CX - FwdX * 2.0);
-  BZ := Round(U.CZ - FwdZ * 2.0);
-  if (BX < 1) or (BX > FGridW - 2) or (BZ < 1) or (BZ > FGridZ - 2) then
-    Exit;
-  for K := 0 to 3 do
-  begin
-    case K of
-      0: begin LX := BX;      LZ := BZ; end;
-      1: begin LX := BX + 1;  LZ := BZ; end;
-      2: begin LX := BX - 1;  LZ := BZ; end;
-    else
-       begin LX := BX;      LZ := BZ + 1; end;
+  { ---- carve a rounded BOWL-SHAPED PIT around the picked cell: a circular
+    radial footprint where every column whose surface still stands above
+    the gently stepped rim (rim level = pick depth + one step per ring
+    radius) loses its top cell, so the hole widens into a sloped basin
+    instead of a narrow vertical trench. Each freed cell deposits exactly
+    one spoil voxel (1:1 mass conservation). }
+  BowlN := 0;
+  for BX := -2 to 2 do
+    for BZ := -2 to 2 do
+    begin
+      if (BX * BX + BZ * BZ) > 5 then
+        Continue;   // circular radial footprint, radius ~2.2
+      RX := FX + BX;
+      RZ := FZ + BZ;
+      if (RX < 1) or (RX > FGridW - 2) or (RZ < 1) or (RZ > FGridZ - 2) then
+        Continue;
+      RimY := FY + Max(Abs(BX), Abs(BZ));   // stepped rim rises outwards
+      RY := HeightAt(RX, RZ);
+      if (RY > RimY) and (RY < FGridH - 1) then
+      begin
+        { One spoil voxel per freed cell; the deposit zone lies far behind
+          the catling so the pit never refills itself. }
+        if not DepositSpoil(DigMat) then
+          Break;   // no room for the spoil - stop the bowl at this ring
+        Dug.X := RX;
+        Dug.Y := RY;
+        Dug.Z := RZ;
+        FDugCells.Add(Dug);
+        Inc(BowlN);
+      end;
     end;
-    if (LX < 1) or (LX > FGridW - 2) or (LZ < 1) or (LZ > FGridZ - 2) then
-      Continue;
-    // deposit on top of the heap column behind the catling (0..+3 growth)
-    LY := Max(1, HeightAt(LX, LZ) + 1);
-    if LY > FGridH - 3 then
-      Continue;
-    S.X := LX;
-    S.Y := LY;
-    S.Z := LZ;
-    S.Mat := DigMat;
-    S.Vel := 0;
-    S.Payload := True;     // lands in empty cells, displaces liquids/gases
-    S.ClusterID := 0;
-    S.DebrisClear := False;
-    FWrites.Add(S);
-    // free the dug cell in front (the host drains FDugCells and frees the
-    // exact cell with an air paint command - 1:1 mass stays conserved)
-    Dug.X := FX;
-    Dug.Y := FY;
-    Dug.Z := FZ;
-    FDugCells.Add(Dug);
-    { One SUCCESSFUL grab step done - the caller ends the dig order on its own
-      once DigStepsDone reaches SBX_DIG_MAX_STEPS. }
-    Inc(U.DigStepsDone);
-    { A small flat dust veil at the dig face (visual only). }
-    DropDustPuff(FX + 0.5, FY + 0.8, FZ + 0.5, 1.2, 0.9 + SBXRnd * 0.5);
-    Result := True;
-    Exit;
-  end;
+  if BowlN = 0 then
+    Exit;   // nothing freed - keep the mass in place
+  { One SUCCESSFUL grab step done - the caller ends the dig order on its own
+    once DigStepsDone reaches SBX_DIG_MAX_STEPS. }
+  Inc(U.DigStepsDone);
+  { A small flat dust veil at the dig face (visual only). }
+  DropDustPuff(FX + 0.5, FY + 0.8, FZ + 0.5, 1.6, 0.9 + SBXRnd * 0.5);
+  Result := True;
 end;
 
-{ One mass-conserving TUNNEL dig step of a catling. The catling digs the
-  2x2 cross-section (two perpendicular columns ahead, top-down to the
-  tunnel floor DigTunY) ONE voxel per step towards DigEnd; every grabbed
-  voxel is deposited 1:1 BEHIND the digger - on the first surface-open
-  column behind, so the heap grows along the rims / the entrance and the
-  dug lane never refills itself. Once both columns reach the floor the
-  catling advances one voxel into the lane. The order ends ON ITS OWN at
-  DigEnd (DigOrder := False, CatState = csIdle) or when an undiggable wall
-  blocks the way.
+{ One mass-conserving TUNNEL dig step of a catling. The catling carves the
+  3-wide standing lane (the three perpendicular columns ahead, dug
+  top-down to the tunnel floor DigTunY, four cells of clearance above the
+  floor) ONE voxel per step towards DigEnd; every grabbed voxel is
+  deposited 1:1 BEHIND the digger - on the first surface-open column
+  behind, so the heap grows along the rims / the entrance and the dug
+  lane never refills itself. The immediate bore ceiling (1 voxel above
+  the cleared lane) and the side walls (1 voxel outside the 3-wide bore)
+  are shored with destructible wall wherever solid soil / sand stands,
+  so the roof holds under hills while blasts and heavy shells still
+  collapse it. Once the front slice reaches the floor the
+  catling advances one voxel along the normalized DigStart -> DigEnd
+  vector, also through already empty front cells, and the order ends ON
+  ITS OWN at DigEnd (DigOrder := False, CatState = csIdle) or when an
+  undiggable wall blocks the way.
 
   ENGINE NOTE: the heightmap only reports the TOPMOST solid voxel per
   column - a covered tunnel would be invisible to the game layer. The
-  "tunnel" is therefore dug as an open 2x2 lane (2 wide, 2 high) at the
-  fixed tunnel height DigStartY - 1: the catlings walk inside it, the 1:1
-  heaps grow along its rims and the render pass shows a proper cut through
-  the dune - everything the gameplay needs, fully trackable through
-  heightmap + surface map like the regular dig step. }
+  lane is therefore dug as an open cut at the fixed tunnel height, wide
+  enough for tanks to drive in; the cohesive SOIL keeps the cut walls and
+  shoulders standing, and everything stays trackable through heightmap +
+  surface map like the regular dig step. }
 function TSandboxGame.TryCatlingTunnelStep(U: TSbxUnit): Boolean;
 var
   DX, DZ, Len, FwdX, FwdZ, PerpX, PerpZ: Single;
   BX, BZ, LX, LY, LZ, WX, WZ, Q, K, PX, PZ, DigQ: Integer;
+  { Shoring stamp cells of the current bore slice. }
+  SX, SY, SZ: Integer;
   DigMat: Integer;
   Clear, Blocked: Boolean;
   S: TSBXStamp;
@@ -3439,35 +3872,28 @@ begin
     Exit;
   U.DigTimer := SBX_DIG_INTERVAL_MIN + Trunc(SBXRnd *
     (SBX_DIG_INTERVAL_MAX - SBX_DIG_INTERVAL_MIN + 1));
-  // heading straight towards the end point
-  DX := U.DigEndX - U.CX;
-  DZ := U.DigEndZ - U.CZ;
+  // advance along the normalized DigStart -> DigEnd line
+  DX := U.DigEndX - U.DigStartX;
+  DZ := U.DigEndZ - U.DigStartZ;
   Len := Max(Hypot(DX, DZ), 0.001);
   FwdX := DX / Len;
   FwdZ := DZ / Len;
   PerpX := -FwdZ;
   PerpZ := FwdX;
   U.DesiredAngle := ArcTan2(DZ, DX);
-  // ---- probe the 2x2 cross-section: dig the top cell of the first
+  // ---- probe the 3-wide front slice: dig the top cell of the first
   // column that still has loose matter above the tunnel floor ----------
   DigMat := 0;
   LX := 0;
   LY := 0;
   LZ := 0;
+  DigQ := 0;
   Clear := True;
   Blocked := False;
-  for Q := 0 to 1 do
+  for Q := -1 to 1 do
   begin
-    if Q = 0 then
-    begin
-      PX := 0;
-      PZ := 0;
-    end
-    else
-    begin
-      PX := Round(PerpX);
-      PZ := Round(PerpZ);
-    end;
+    PX := Round(PerpX * Q);
+    PZ := Round(PerpZ * Q);
     BX := Round(U.CX + FwdX * 1.6) + PX;
     BZ := Round(U.CZ + FwdZ * 1.6) + PZ;
     if (BX < 1) or (BX > FGridW - 2) or (BZ < 1) or (BZ > FGridZ - 2) then
@@ -3477,18 +3903,23 @@ begin
     end;
     if HeightAt(BX, BZ) <= U.DigTunY then
       Continue;   // this column already reaches the tunnel floor
-    Clear := False;   // still matter ahead of the cross-section
+    Clear := False;   // still matter ahead of the slice
     LY := HeightAt(BX, BZ);
     if LY >= FGridH - 1 then
       Continue;
     // the topmost cell must be loose bulk matter (same 1:1 rule as the
-    // hole dig: sand / salt / gunpowder, wood only every second attempt)
+    // hole dig: sand / salt / gunpowder / soil / plant, wood only every
+    // second attempt)
     if FSurface[BX + FGridW * BZ] = SBX_MAT_SAND then
       DigMat := SBX_MAT_SAND
     else if FSurface[BX + FGridW * BZ] = SBX_MAT_SALT then
       DigMat := SBX_MAT_SALT
     else if FSurface[BX + FGridW * BZ] = SBX_MAT_POWDER then
       DigMat := SBX_MAT_POWDER
+    else if FSurface[BX + FGridW * BZ] = SBX_MAT_SOIL then
+      DigMat := SBX_MAT_SOIL
+    else if FSurface[BX + FGridW * BZ] = SBX_MAT_PLANT then
+      DigMat := SBX_MAT_PLANT
     else if FSurface[BX + FGridW * BZ] = SBX_MAT_WOOD then
       DigMat := SBX_MAT_WOOD;
     if DigMat <> 0 then
@@ -3508,8 +3939,8 @@ begin
       column behind on the lane that still reaches ABOVE the tunnel
       floor - the heap grows along the rims / at the entrance and the
       dug lane itself stays clear. Fallback: the outer rim column beside
-      the dug cell (perp 0 -> rim at -perp, perp 1 -> rim at +2*perp -
-      those columns are never part of the 2-wide cut). }
+      the dug cell (perp -1 -> rim at +perp, perp +1 -> rim at -2*perp -
+      those columns are never part of the 3-wide cut). }
     WX := -1;
     WZ := -1;
     for K := 2 to 7 do
@@ -3527,15 +3958,15 @@ begin
     if WX < 0 then
     begin
       // everything behind is already dug lane - use the rim beside
-      if DigQ = 0 then
+      if DigQ = -1 then
       begin
-        WX := LX - Round(PerpX);
-        WZ := LZ - Round(PerpZ);
+        WX := LX + Round(PerpX);
+        WZ := LZ + Round(PerpZ);
       end
       else
       begin
-        WX := LX + Round(PerpX) * 2;
-        WZ := LZ + Round(PerpZ) * 2;
+        WX := LX - Round(PerpX) * 2;
+        WZ := LZ - Round(PerpZ) * 2;
       end;
       if (WX < 1) or (WX > FGridW - 2) or (WZ < 1) or (WZ > FGridZ - 2)
         or (HeightAt(WX, WZ) <= U.DigTunY) then
@@ -3556,11 +3987,60 @@ begin
       S.DebrisClear := False;
       FWrites.Add(S);
     end;
-    // free the dug cell (host air command - 1:1 mass stays conserved)
+    // free the dug cell (host eraser command - 1:1 mass stays conserved)
     Dug.X := LX;
     Dug.Y := LY;
     Dug.Z := LZ;
     FDugCells.Add(Dug);
+    { ---- TUNNEL SHORING: the immediate ceiling (1 voxel above the cleared
+      bore) and the side walls (1 voxel outside the 3-wide bore) turn into
+      destructible wall wherever solid soil / sand stands, so the roof holds
+      under hills while blasts and heavy shells still collapse it. The
+      shoring rides the same stamp list as the spoil (payload writes). }
+    for Q := -2 to 2 do
+    begin
+      if Abs(Q) = 2 then
+      begin
+        // side wall columns: 1 voxel outside the 3-wide bore
+        SX := LX + Round(PerpX) * Q;
+        SZ := LZ + Round(PerpZ) * Q;
+        for SY := U.DigTunY + 1 to U.DigTunY + 4 do
+        begin
+          if (SX < 1) or (SX > FGridW - 2) or (SZ < 1) or (SZ > FGridZ - 2)
+            or (SY < 1) or (SY >= FGridH - 1) then
+            Continue;
+          S.X := SX;
+          S.Y := SY;
+          S.Z := SZ;
+          S.Mat := SBX_MAT_WALL;
+          S.Vel := 0;
+          S.Payload := True;
+          S.ClusterID := 0;
+          S.DebrisClear := False;
+          FWrites.Add(S);
+        end;
+      end;
+    end;
+    for Q := -1 to 1 do
+    begin
+      // ceiling cells: 1 voxel above the cleared bore, across its width
+      SX := LX + Round(PerpX) * Q;
+      SZ := LZ + Round(PerpZ) * Q;
+      SY := U.DigTunY + 5;
+      if (SX >= 1) and (SX <= FGridW - 2) and (SZ >= 1) and (SZ <= FGridZ - 2)
+        and (SY >= 1) and (SY < FGridH - 1) then
+      begin
+        S.X := SX;
+        S.Y := SY;
+        S.Z := SZ;
+        S.Mat := SBX_MAT_WALL;
+        S.Vel := 0;
+        S.Payload := True;
+        S.ClusterID := 0;
+        S.DebrisClear := False;
+        FWrites.Add(S);
+      end;
+    end;
     Inc(U.DigStepsDone);
     { A small flat dust veil at the dig face. }
     DropDustPuff(LX + 0.5, LY + 0.8, LZ + 0.5, 1.2, 0.9 + SBXRnd * 0.5);
@@ -3569,8 +4049,9 @@ begin
   end;
   if Clear then
   begin
-    // cross-section clear: advance ONE voxel into the lane (the regular
-    // terrain follow below steps the catling down onto the lane floor)
+    // front slice clear: advance ONE voxel along the start->end line,
+    // also when the front cells are already empty (the regular terrain
+    // follow below steps the catling down onto the lane floor)
     U.CX := EnsureRange(U.CX + FwdX * 1.0, 1.5, FGridW - 2.5);
     U.CZ := EnsureRange(U.CZ + FwdZ * 1.0, 1.5, FGridZ - 2.5);
     U.StampDirty := True;
@@ -3610,6 +4091,8 @@ procedure TSandboxGame.UpdateControlledUnit(Dt: Single;
 var
   U: TSbxUnit;
   MVX, MVZ, MVLen, Spd, NewX, NewY, NewZ, GY: Single;
+  SlopeF3: Single;   // uphill speed factor of the controlled tank
+  Cliff3: Boolean;   // cliff flag of the controlled tank
 begin
   if (FControlledUnitIdx < 0) or (FControlledUnitIdx >= FUnits.Count) then
     Exit;
@@ -3625,14 +4108,16 @@ begin
   { ---- CATLING ---------------------------------------------------------- }
   if U.Kind = sukSoldier then
   begin
+    { Fine steering: the turn rate and the walk speed stay gentle for
+      precise positioning along (Cos(U.Angle), Sin(U.Angle)). }
     if Input.MoveLeft then
-      U.Angle := SBXDeltaAngle(U.Angle, U.Angle - SBX_HELI_ROT * 2.0 * Dt, 10.0);
+      U.Angle := SBXDeltaAngle(U.Angle, U.Angle - SBX_HELI_ROT * 1.1 * Dt, 10.0);
     if Input.MoveRight then
-      U.Angle := SBXDeltaAngle(U.Angle, U.Angle + SBX_HELI_ROT * 2.0 * Dt, 10.0);
+      U.Angle := SBXDeltaAngle(U.Angle, U.Angle + SBX_HELI_ROT * 1.1 * Dt, 10.0);
 
     if Input.MoveFwd or Input.MoveBack then
     begin
-      Spd := U.Speed * Dt;
+      Spd := U.Speed * 0.7 * Dt;
       if Input.MoveBack then
         Spd := -Spd * 0.6;
       U.CX := EnsureRange(U.CX + Cos(U.Angle) * Spd, 1.5, FGridW - 2.5);
@@ -3703,14 +4188,24 @@ begin
       U.Shudder := 0.35;   // stuck: cannot drive, cannot fire, only rumble
       Exit;
     end;
-    // hull drive along / against the heading
+    // hull drive along / against the heading; the slope alignment slows
+    // uphill drives and blocks cliff steps like the RTS steering
     if Input.MoveFwd or Input.MoveBack then
     begin
-      Spd := U.Speed * Dt;
-      if Input.MoveBack then
-        Spd := -Spd * 0.5;
-      U.CX := EnsureRange(U.CX + Cos(U.Angle) * Spd, 1.5, FGridW - 2.5);
-      U.CZ := EnsureRange(U.CZ + Sin(U.Angle) * Spd, 1.5, FGridZ - 2.5);
+      UpdateUnitSlope(U, SlopeF3, Cliff3);
+      if Cliff3 and Input.MoveFwd then
+      begin
+        // cliff ahead: refuse the forward drive (reverse stays free)
+        U.Shudder := 0.2;
+      end
+      else
+      begin
+        Spd := U.Speed * SlopeF3 * Dt;
+        if Input.MoveBack then
+          Spd := -Spd * 0.5;
+        U.CX := EnsureRange(U.CX + Cos(U.Angle) * Spd, 1.5, FGridW - 2.5);
+        U.CZ := EnsureRange(U.CZ + Sin(U.Angle) * Spd, 1.5, FGridZ - 2.5);
+      end;
     end;
     // hull turn (slower than a catling's)
     if Input.MoveLeft then
@@ -3960,6 +4455,177 @@ begin
 end;
 
 { =============================================================================
+  RADIAL FLASH POOL (short-lived point lights)
+============================================================================= }
+
+{ Drops a new flash into the weakest slot of the fixed pool (the lowest
+  intensity, or the first free slot). }
+procedure TSandboxGame.SpawnFlash(X, Y, Z, Radius, R, G, B, Intensity: Single);
+var
+  I, Slot: Integer;
+begin
+  if Intensity < SBX_FLASH_MIN then
+    Exit;
+  Slot := -1;
+  for I := 0 to SBX_FLASH_MAX - 1 do
+    if I >= FFlashCount then
+    begin
+      Slot := I;             // first free slot past the live count
+      Break;
+    end
+    else if (Slot < 0) or (FFlashes[I].Intensity < FFlashes[Slot].Intensity) then
+      Slot := I;
+  if Slot < 0 then
+    Exit;
+  FFlashes[Slot].X := X;
+  FFlashes[Slot].Y := Y;
+  FFlashes[Slot].Z := Z;
+  FFlashes[Slot].Radius := Max(Radius, 0.5);
+  FFlashes[Slot].R := R;
+  FFlashes[Slot].G := G;
+  FFlashes[Slot].B := B;
+  FFlashes[Slot].Intensity := Intensity;
+  if Slot + 1 > FFlashCount then
+    FFlashCount := Slot + 1;
+end;
+
+{ Decays every live flash by SBX_FLASH_DECAY per 25 Hz tick; the pool
+  compacts once the intensities drop below SBX_FLASH_MIN. }
+procedure TSandboxGame.UpdateFlashes;
+var
+  I, Live: Integer;
+begin
+  Live := 0;
+  for I := 0 to FFlashCount - 1 do
+  begin
+    FFlashes[I].Intensity := FFlashes[I].Intensity * SBX_FLASH_DECAY;
+    if FFlashes[I].Intensity >= SBX_FLASH_MIN then
+    begin
+      FFlashes[Live] := FFlashes[I];
+      Inc(Live);
+    end;
+  end;
+  FFlashCount := Live;
+end;
+
+{ =============================================================================
+  TERRAIN SLOPE ALIGNMENT (ground units)
+============================================================================= }
+
+{ Samples the ground heights ahead / behind / left / right of the unit
+  along its heading (~1.5 voxels out), derives the clamped pitch / roll
+  angles and eases the unit toward them. The returned SpeedFactor slows
+  uphill drives; Cliff reports a step higher than SBX_MAX_STEP ahead. }
+procedure TSandboxGame.UpdateUnitSlope(U: TSbxUnit; out SpeedFactor: Single;
+  out Cliff: Boolean);
+var
+  FwdX, FwdZ, RgtX, RgtZ: Single;
+  HA, HB, HL, HR, DPitch, DRoll, TPitch, TRoll: Single;
+  AX, AZ, BX, BZ, LX, LZ, RX, RZ: Integer;
+begin
+  SpeedFactor := 1.0;
+  Cliff := False;
+  if (U = nil) or U.Dying then
+    Exit;
+  if U.Kind = sukHeli then
+  begin
+    // flying units stay level
+    U.Pitch2 := 0;
+    U.Roll2 := 0;
+    Exit;
+  end;
+  if not FHeightValid then
+  begin
+    U.Pitch2 := 0;
+    U.Roll2 := 0;
+    Exit;
+  end;
+  FwdX := Cos(U.Angle);
+  FwdZ := Sin(U.Angle);
+  RgtX := -FwdZ;
+  RgtZ := FwdX;
+  AX := Round(U.CX + FwdX * SBX_SLOPE_AHEAD);
+  AZ := Round(U.CZ + FwdZ * SBX_SLOPE_AHEAD);
+  BX := Round(U.CX - FwdX * SBX_SLOPE_AHEAD);
+  BZ := Round(U.CZ - FwdZ * SBX_SLOPE_AHEAD);
+  LX := Round(U.CX + RgtX * SBX_SLOPE_AHEAD);
+  LZ := Round(U.CZ + RgtZ * SBX_SLOPE_AHEAD);
+  RX := Round(U.CX - RgtX * SBX_SLOPE_AHEAD);
+  RZ := Round(U.CZ - RgtZ * SBX_SLOPE_AHEAD);
+  HA := HeightAt(AX, AZ);
+  HB := HeightAt(BX, BZ);
+  HL := HeightAt(LX, LZ);
+  HR := HeightAt(RX, RZ);
+  { Cliff block: the ground ahead jumps more than the unit step height
+    above the current standing level (BaseY - 1 = the terrain top under
+    the feet), regardless of what the A* corner guards allowed further
+    out. }
+  if (HA - (U.BaseY - 1)) > SBX_MAX_STEP then
+    Cliff := True;
+  // pitch: nose up when the ground ahead is higher (positive = climb)
+  DPitch := (HA - HB) / (2.0 * SBX_SLOPE_AHEAD);
+  TPitch := ArcTan(DPitch);
+  // roll: right side higher tilts the hull to the left
+  DRoll := (HR - HL) / (2.0 * SBX_SLOPE_AHEAD);
+  TRoll := ArcTan(DRoll);
+  TPitch := EnsureRange(TPitch, -SBX_SLOPE_MAX_ANG, SBX_SLOPE_MAX_ANG);
+  TRoll := EnsureRange(TRoll, -SBX_SLOPE_MAX_ANG, SBX_SLOPE_MAX_ANG);
+  U.Pitch2 := U.Pitch2 + (TPitch - U.Pitch2) * SBX_SLOPE_SMOOTH;
+  U.Roll2 := U.Roll2 + (TRoll - U.Roll2) * SBX_SLOPE_SMOOTH;
+  // uphill speed: climbing angles cost speed down to SBX_SLOPE_SPEED_MIN
+  if TPitch > 0.05 then
+    SpeedFactor := 1.0 - (TPitch / SBX_SLOPE_MAX_ANG) *
+      (1.0 - SBX_SLOPE_SPEED_MIN);
+end;
+
+{ =============================================================================
+  HYBRID SDF TREE ANCHORS
+============================================================================= }
+
+procedure TSandboxGame.AddTree(const T: TSBXTree);
+begin
+  if FTrees.Count >= SBX_TREES_MAX then
+    Exit;
+  FTrees.Add(T);
+end;
+
+procedure TSandboxGame.ClearTrees;
+begin
+  FTrees.Clear;
+end;
+
+{ Index of the tree anchored at (X, Z), -1 when none stands there. }
+function TSandboxGame.TreeAt(X, Z: Integer): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := 0 to FTrees.Count - 1 do
+    if (Abs(FTrees[I].X - X) <= 1.0) and (Abs(FTrees[I].Z - Z) <= 1.0) then
+      Exit(I);
+end;
+
+function TSandboxGame.GetFlash(Index: Integer): TSBXFlash;
+begin
+  Result := FFlashes[Index];
+end;
+
+function TSandboxGame.GetFlashCount: Integer;
+begin
+  Result := FFlashCount;
+end;
+
+function TSandboxGame.GetTree(Index: Integer): TSBXTree;
+begin
+  Result := FTrees[Index];
+end;
+
+function TSandboxGame.GetTreeCount: Integer;
+begin
+  Result := FTrees.Count;
+end;
+
+{ =============================================================================
   MINIMAL ENEMY AI
 
   The AI only SPAWNS standard units from time to time on free sand ground
@@ -3972,12 +4638,26 @@ procedure TSandboxGame.UpdateAI(Dt: Single);
 var
   I, EX, EY, EZ: Integer;
   U: TSbxUnit;
+  Helis: Integer;
 begin
   // ---- wall building disabled -------------------------------------------
   // The AI builds NOTHING - walls only ever exist where the player
   // paints them, and any wall request still lingering in FWalls from a
   // previous tick is dropped here.
   FWalls.Clear;
+
+  // ---- reinforce lost helicopters alongside the ground units -------------
+  // The enemy heli patrol starts with one or two machines (BeginBattle);
+  // the production loop below rebuilds them while the enemy heli pad core
+  // stands, so clearing the air force needs the pad shot down too.
+  Helis := 0;
+  for I := 0 to FUnits.Count - 1 do
+    if (not FUnits[I].Dying) and FUnits[I].IsEnemy
+      and (FUnits[I].Kind = sukHeli) then
+      Inc(Helis);
+  if (Helis < 2) and (CountTeam(True) < SBX_MAX_ENEMY_UNITS)
+    and ModuleIntact(1, smkPad) then
+    SpawnHeliUnit(True, EnemyBaseX, FGridZ div 2);
 
   // ---- spawn a standard tank or catling at the AI base --------------------
   FAISpawnT := FAISpawnT - Dt;
@@ -4003,6 +4683,8 @@ begin
   end;
 
   // ---- send one unit across a bridge towards the player base --------------
+  // Helis ride the same call: OrderUnit gives a sukHeli a straight flight
+  // target instead of an A* path, so the patrol sweeps the map.
   FAIAttackT := FAIAttackT - Dt;
   if FAIAttackT <= 0 then
   begin
@@ -4051,14 +4733,35 @@ begin
   // a PLAYER HELI UNIT hovers visibly over the own
   // base at the start of every battle - a regular sukHeli member of the
   // shared unit list. CALM START: the hover height is derived from the
-  // ARENA GROUND LINE (BaseH + SBX_HELI_HOVER = BaseH + 10), never from the
-  // live heightmap, so a stale / blasted heightmap can neither destroy it
-  // on spawn nor trap it in a respawn loop.
+  // SIDE GROUND LINE (side ground + SBX_HELI_HOVER = side ground + 10),
+  // never from the live heightmap, so a stale / blasted heightmap can
+  // neither destroy it on spawn nor trap it in a respawn loop; the dam
+  // arena's terrace lifts the reservoir-side cruise altitude with it.
   SpawnUnit(sukHeli, False, PlayerBaseX, FGridZ div 2);
   with FUnits[FUnits.Count - 1] do
   begin
-    PosY := EnsureRange(FBaseH + SBX_HELI_HOVER, 4, FGridH - 6);
+    PosY := EnsureRange(SideBaseH(0) + SBX_HELI_HOVER, 4, FGridH - 6);
     BaseY := Max(1, Round(PosY) - 1);
+  end;
+  // ENEMY HELICOPTERS: one or two sukHeli units (seeded by the arena tick)
+  // hover near the enemy base at the same cruise altitude. They patrol and
+  // engage through the regular UpdateHeliUnits / UpdateUnits combat paths -
+  // the shared KindFlags make the renderer, searchlight and fog-of-war
+  // filtering treat them exactly like the friendly ones.
+  SpawnUnit(sukHeli, True, EnemyBaseX, (FGridZ div 2) - 3);
+  with FUnits[FUnits.Count - 1] do
+  begin
+    PosY := EnsureRange(SideBaseH(1) + SBX_HELI_HOVER, 4, FGridH - 6);
+    BaseY := Max(1, Round(PosY) - 1);
+  end;
+  if (FTick and 1) = 1 then
+  begin
+    SpawnUnit(sukHeli, True, EnemyBaseX, (FGridZ div 2) + 3);
+    with FUnits[FUnits.Count - 1] do
+    begin
+      PosY := EnsureRange(SideBaseH(1) + SBX_HELI_HOVER, 4, FGridH - 6);
+      BaseY := Max(1, Round(PosY) - 1);
+    end;
   end;
   // heli record: only the respawn state is mirrored (the direct-
   // control mode reads the unit itself)
@@ -4066,13 +4769,63 @@ begin
   FHeli.HP := FHeli.MaxHP;
   FHeli.X := PlayerBaseX;
   FHeli.Z := FGridZ * 0.5;
-  FHeli.Y := EnsureRange(FBaseH + SBX_HELI_HOVER, 4, FGridH - 6);
+  FHeli.Y := EnsureRange(SideBaseH(0) + SBX_HELI_HOVER, 4, FGridH - 6);
   FHeli.Yaw := 0;
   FHeli.Pitch := 0;
   FHeli.Throttle := 0.5;
   FHeli.VelX := 0;
   FHeli.VelZ := 0;
   FHeli.VelY := 0;
+end;
+
+{ Victory watch of the active arena. The win condition covers the WHOLE
+  enemy force: every enemy unit of any kind (tanks, catlings and the
+  helicopters alike) plus every enemy structure (the rocket silo anchor,
+  tank ramp and heli pad cores) must be gone while at least one enemy unit
+  existed during the match. When that holds, the banner countdown runs for
+  three seconds; once it expires the level counter advances and the
+  next-arena rebuild is requested through FNextLevelPending (the host
+  draws a fresh FArenaSeed, clears the pending debris / orders and
+  triggers the new preset). }
+procedure TSandboxGame.UpdateVictory(Dt: Single);
+var
+  I: Integer;
+  EnemyLeft, StructuresLeft: Boolean;
+  U: TSbxUnit;
+begin
+  if (not FGameStarted) or FOnlyBuild then
+    Exit;
+  if FVictoryTimer > 0 then
+  begin
+    FVictoryTimer := FVictoryTimer - Dt;
+    if FVictoryTimer <= 0 then
+    begin
+      FVictoryTimer := 0;
+      Inc(FLevel);
+      FNextLevelPending := True;
+    end;
+    Exit;
+  end;
+  if FNextLevelPending then
+    Exit;   // the host rebuilds the arena and resets the flag
+  // any live enemy unit still stands?
+  EnemyLeft := False;
+  for I := 0 to FUnits.Count - 1 do
+  begin
+    U := FUnits[I];
+    if (not U.Dying) and U.IsEnemy then
+    begin
+      EnemyLeft := True;
+      Break;
+    end;
+  end;
+  // enemy structures: the three module cores of the enemy half
+  StructuresLeft := ModuleIntact(1, smkMortar) or ModuleIntact(1, smkRamp)
+    or ModuleIntact(1, smkPad);
+  // BeginBattle fields an enemy army, so a started match always had at
+  // least one enemy unit on the field.
+  if (not EnemyLeft) and (not StructuresLeft) and FGameStarted then
+    FVictoryTimer := 3.0;
 end;
 
 { Plain A* move order: clears any attack target first, and also a
@@ -4129,9 +4882,10 @@ begin
 end;
 
 { TUNNEL order (drag of the dig tool) - every selected catling walks to
-  DigStart first and then digs the 2x2 lane along the line to DigEnd at the
-  fixed tunnel height DigStartY - 1 (TryCatlingTunnelStep: 1:1 sand
-  deposition behind / on the rims). The order ends ON ITS OWN at DigEnd
+  DigStart first and then carves the 3-wide standing lane along the line
+  to DigEnd at the fixed tunnel height (TryCatlingTunnelStep: 1:1 spoil
+  deposition behind / on the rims, advance along the normalized
+  DigStart -> DigEnd vector). The order ends ON ITS OWN at DigEnd
   (DigOrder := False, CatState = csIdle). EY is the picked end surface
   height - informational, the stop check is XZ based. }
 procedure TSandboxGame.OrderSelectedDigTunnel(SX, SY, SZ, EX, EY, EZ: Integer);
@@ -4140,8 +4894,8 @@ var
   U: TSbxUnit;
 begin
   // tunnel floor target: dig down until the column tops reach TunY, so
-  // the interior bottom cell sits at DigStartY - 1 (2x2 clear opening)
-  TunY := EnsureRange(SY - 2, 1, FGridH - 4);
+  // the lane keeps four cells of standing clearance above the floor
+  TunY := EnsureRange(SY - 4, 1, FGridH - 6);
   for I := 0 to FUnits.Count - 1 do
   begin
     U := FUnits[I];
@@ -4150,10 +4904,12 @@ begin
     if not U.Selected then
       Continue;
     U.DigOrder := True;
-    U.DigJob := 2;          // tunnel: dig the lane along the line
+    U.DigJob := 2;          // tunnel: carve the lane along the line
     U.DigStepsDone := 0;
     U.InCover := False;
     U.DigTunY := TunY;
+    U.DigStartX := SX + 0.5;
+    U.DigStartZ := SZ + 0.5;
     U.DigEndX := EX;
     U.DigEndZ := EZ;
     U.TargetID := 0;
@@ -4724,11 +5480,20 @@ begin
       if (not FUnits[I].Dying) and FUnits[I].Selected then
         Inc(FSelectedCount);
     UpdateModules;           // castle core modules follow the heightmap
+    UpdateVictory(Dt);       // banner countdown + level progression
     UpdateBuriedTanks;       // freeze / free buried tanks first
     UpdateUnitSeparation;    // lateral min distance, standing too
     UpdateControlledUnit(Dt, ControlInput); // direct control of one unit
     UpdateHeliUnits(Dt);     // sukHeli RTS flight (straight, no A*)
     UpdateUnits(Dt);
+    UpdateFlashes;          // decay the radial point flash pool
+    { Tree anchor upkeep: a crown renders only while its trunk anchor
+      column still reaches the recorded base height (blasts, fire and
+      shovel work collapse it, tanks clear their own crush above). }
+    for I := FTrees.Count - 1 downto 0 do
+      if HeightAt(Round(FTrees[I].X), Round(FTrees[I].Z)) <
+        Round(FTrees[I].Y) - 1 then
+        FTrees.Delete(I);
     UpdateSteamPuffs(Dt);   // age out the catling-breath puff markers
     UpdatePickup;            // T-1000 loose-part collection
     UpdateMerging;           // T-1000 wreck merging
