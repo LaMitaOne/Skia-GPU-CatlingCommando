@@ -94,3 +94,14 @@ latest Updates:
 - Added `RenderStyle` selector (`Voxel`, `Brick` with top-face studs and plastic specular, and `Toon` cel-shading with ink outlines)
 - Lowered minimap opacity so terrain reads clearly underneath
 - Added `4x4x4` brick occupancy skipping, dirty-brick wake tracking, compact local AO taps, and `0.75x` dynamic render scaling strictly during active camera movement
+
+
+----
+
+more Catlings:
+
+- [SkiaDesktopPetBase](https://github.com/LaMitaOne/SkiaDesktopPetBase) — Skia Desktop Pet
+- [Skia-MegaCatling](https://github.com/LaMitaOne/Skia-MegaCatling) — 2D MegaCatling (Megaman platformer/shooter)
+- [SkiaLemmings](https://github.com/LaMitaOne/SkiaLemmings) — 2D Lemmings/Worms/Portal/Touch hybrid
+- [Skia-A-Cats-Life](https://github.com/LaMitaOne/Skia-A-Cats-Life) — 2.5D Isometric cat game
+- [Skia-GPU-Catlings](https://github.com/LaMitaOne/Skia-GPU-Catlings) — 2D Lemmings(Catlings)/Worms/Portal/Touch hybrid GPU Version
