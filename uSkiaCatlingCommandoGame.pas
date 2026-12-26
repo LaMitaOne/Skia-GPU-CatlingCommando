@@ -4563,7 +4563,7 @@ begin
   if (HA - (U.BaseY - 1)) > SBX_MAX_STEP then
     Cliff := True;
   // pitch: nose up when the ground ahead is higher (positive = climb)
-  DPitch := (HA - HB) / (2.0 * SBX_SLOPE_AHEAD);
+  DPitch := (HB - HA) / (2.0 * SBX_SLOPE_AHEAD);
   TPitch := ArcTan(DPitch);
   // roll: right side higher tilts the hull to the left
   DRoll := (HR - HL) / (2.0 * SBX_SLOPE_AHEAD);
